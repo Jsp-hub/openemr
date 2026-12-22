@@ -18,9 +18,11 @@ namespace OpenEMR\Tests\Services\Modules\EhiExporter\Import;
 
 use Composer\Autoload\ClassLoader;
 use OpenEMR\Common\Database\QueryUtils;
+use OpenEMR\Common\Database\SqlQueryException;
 use OpenEMR\Modules\EhiExporter\Import\Batch\BatchCounts;
 use OpenEMR\Modules\EhiExporter\Import\Batch\BatchStatus;
 use OpenEMR\Modules\EhiExporter\Import\Batch\DatabaseBatchStore;
+use OpenEMR\Modules\EhiExporter\Import\Batch\Mapping;
 use OpenEMR\Modules\EhiExporter\Import\Batch\NewBatch;
 use OpenEMR\Modules\EhiExporter\Import\Source\SourceFormat;
 use OpenEMR\Services\Utils\SQLUpgradeService;
@@ -32,6 +34,9 @@ final class DatabaseBatchStoreTest extends TestCase
 
     /** Marks this test's batches, so cleanup removes only those; their mappings go with them. */
     private const SOURCE_SYSTEM = 'ehi-batch-store-test';
+
+    /** A second source system, for tests that need two; cleaned up the same way. */
+    private const OTHER_SOURCE_SYSTEM = 'ehi-batch-store-test-other';
 
     /** Every table the module's table.sql creates, children first, so they can be dropped in this order. */
     private const MODULE_TABLES = [
@@ -174,6 +179,133 @@ final class DatabaseBatchStoreTest extends TestCase
         self::assertEquals(new BatchCounts(), $batch->counts);
     }
 
+    public function testFinishSavesTheStatusTheCountsAndTheFinishTime(): void
+    {
+        $id = $this->startBatch();
+
+        $this->store->finish($id, BatchStatus::Completed, new BatchCounts(5, 3, 1, 1));
+
+        $batch = $this->store->find($id);
+        self::assertNotNull($batch);
+        self::assertSame(BatchStatus::Completed, $batch->status);
+        self::assertEquals(new BatchCounts(5, 3, 1, 1), $batch->counts);
+        self::assertNotNull($this->finishedAt($id));
+    }
+
+    public function testSetStatusChangesOnlyTheStatusAndSetsTheFinishTime(): void
+    {
+        $id = $this->startBatch();
+        $this->store->finish($id, BatchStatus::Completed, new BatchCounts(2, 2, 0, 0));
+
+        $this->store->setStatus($id, BatchStatus::RolledBack);
+
+        $batch = $this->store->find($id);
+        self::assertNotNull($batch);
+        self::assertSame(BatchStatus::RolledBack, $batch->status);
+        // The counts saved by finish() stay as they were.
+        self::assertEquals(new BatchCounts(2, 2, 0, 0), $batch->counts);
+        self::assertNotNull($this->finishedAt($id));
+    }
+
+    public function testFindReturnsNullForAnUnknownBatch(): void
+    {
+        $unknownId = self::toInt(
+            QueryUtils::fetchSingleValue('SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM ehi_import_batch', 'next_id'),
+            'The next batch id'
+        );
+
+        self::assertNull($this->store->find($unknownId));
+    }
+
+    public function testFindTargetIdReturnsTheIdAMappingRecorded(): void
+    {
+        $id = $this->startBatch();
+
+        $this->store->addMapping($this->mapping($id, 'src-1', 42, true));
+
+        self::assertSame(42, $this->store->findTargetId(self::SOURCE_SYSTEM, 'insurance_companies', 'src-1'));
+        // Nothing was mapped for this source id.
+        self::assertNull($this->store->findTargetId(self::SOURCE_SYSTEM, 'insurance_companies', 'src-unmapped'));
+    }
+
+    public function testMappingsComeBackNewestFirst(): void
+    {
+        $id = $this->startBatch();
+        $this->store->addMapping($this->mapping($id, 'src-1', 101, true));
+        $this->store->addMapping($this->mapping($id, 'src-2', 102, false));
+        $this->store->addMapping($this->mapping($id, 'src-3', 103, true));
+
+        $mappings = $this->store->mappings($id);
+
+        // Rollback deletes in this order, so the newest record goes first.
+        self::assertSame(['src-3', 'src-2', 'src-1'], array_map(static fn(Mapping $m): string => $m->sourceId, $mappings));
+        // Every field survives the round trip, including created = false.
+        self::assertEquals($this->mapping($id, 'src-2', 102, false), $mappings[1]);
+    }
+
+    public function testDeleteMappingsRemovesOnlyThatBatchsMappings(): void
+    {
+        $first = $this->startBatch();
+        $second = $this->startBatch();
+        $this->store->addMapping($this->mapping($first, 'src-1', 201, true));
+        $this->store->addMapping($this->mapping($second, 'src-2', 202, true));
+
+        $this->store->deleteMappings($first);
+
+        self::assertSame([], $this->store->mappings($first));
+        self::assertNull($this->store->findTargetId(self::SOURCE_SYSTEM, 'insurance_companies', 'src-1'));
+        self::assertCount(1, $this->store->mappings($second));
+        // The batch itself is kept; only its mappings go.
+        self::assertNotNull($this->store->find($first));
+    }
+
+    public function testASourceRowCannotBeMappedTwiceFromTheSameSystem(): void
+    {
+        $first = $this->startBatch();
+        $second = $this->startBatch();
+        $this->store->addMapping($this->mapping($first, 'src-1', 301, true));
+
+        // The unique key spans batches: a later batch cannot map the same source row again.
+        $this->expectException(SqlQueryException::class);
+        $this->store->addMapping($this->mapping($second, 'src-1', 302, true));
+    }
+
+    public function testTheSameSourceIdFromAnotherSystemIsMappedSeparately(): void
+    {
+        $id = $this->startBatch();
+        $otherId = $this->startBatch(self::OTHER_SOURCE_SYSTEM);
+
+        $this->store->addMapping($this->mapping($id, 'src-1', 401, true));
+        $this->store->addMapping(new Mapping($otherId, self::OTHER_SOURCE_SYSTEM, 'insurance_companies', 'src-1', 'insurance_companies', 402, true));
+
+        self::assertSame(401, $this->store->findTargetId(self::SOURCE_SYSTEM, 'insurance_companies', 'src-1'));
+        self::assertSame(402, $this->store->findTargetId(self::OTHER_SOURCE_SYSTEM, 'insurance_companies', 'src-1'));
+    }
+
+    private function startBatch(string $sourceSystem = self::SOURCE_SYSTEM): int
+    {
+        return $this->store->start(new NewBatch(
+            SourceFormat::EhiCsv,
+            $sourceSystem,
+            '/tmp/ehi-batch-store-test',
+            hash('sha256', 'batch store test data'),
+            $this->adminId,
+        ));
+    }
+
+    /**
+     * A mapping of an insurance_companies source row from this test's source system.
+     */
+    private function mapping(int $batchId, string $sourceId, int $targetId, bool $created): Mapping
+    {
+        return new Mapping($batchId, self::SOURCE_SYSTEM, 'insurance_companies', $sourceId, 'insurance_companies', $targetId, $created);
+    }
+
+    private function finishedAt(int $batchId): mixed
+    {
+        return QueryUtils::fetchSingleValue('SELECT finished_at FROM ehi_import_batch WHERE id = ?', 'finished_at', [$batchId]);
+    }
+
     private static function categoryExists(): bool
     {
         $count = QueryUtils::fetchSingleValue('SELECT COUNT(*) AS `n` FROM `categories` WHERE `name` = ?', 'n', [self::DOCUMENT_CATEGORY]);
@@ -194,7 +326,10 @@ final class DatabaseBatchStoreTest extends TestCase
     private function deleteTestBatches(): void
     {
         // ON DELETE CASCADE removes the batches' mappings too.
-        QueryUtils::sqlStatementThrowException('DELETE FROM ehi_import_batch WHERE source_system = ?', [self::SOURCE_SYSTEM]);
+        QueryUtils::sqlStatementThrowException(
+            'DELETE FROM ehi_import_batch WHERE source_system IN (?, ?)',
+            [self::SOURCE_SYSTEM, self::OTHER_SOURCE_SYSTEM]
+        );
     }
 
     /**
